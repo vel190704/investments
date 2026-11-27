@@ -43,18 +43,25 @@ def health():
 
 
 # ---------------- import
+def _checked_upload(filename: str | None, data: bytes) -> str:
+    """Extension + zip signature + size (the content type is ignored); a 400/413 with the reason otherwise."""
+    from app.importer.upload import UploadRejected, check_upload
+
+    try:
+        return check_upload(filename, data, MAX_UPLOAD_BYTES)
+    except UploadRejected as e:
+        raise HTTPException(e.status, e.message) from None
+
+
 @router.post("/import")
 async def upload(background: BackgroundTasks, file: UploadFile = File(...), resolve: bool = True,
                  session: Session = Depends(get_session)):
-    if not (file.filename or "").lower().endswith(".xlsx"):
-        raise HTTPException(400, "Please upload an .xlsx workbook")
     data = await file.read()
-    if len(data) > MAX_UPLOAD_BYTES:
-        raise HTTPException(413, "File too large")
+    name = _checked_upload(file.filename, data)
     with tempfile.TemporaryDirectory() as d:
         p = Path(d) / "upload.xlsx"
         p.write_bytes(data)
-        report = import_workbook(session, p, file_name=Path(file.filename).name)
+        report = import_workbook(session, p, file_name=name)
     session.commit()
     resolution = _defer_resolution(background, session) if report["ok"] and resolve else None
     return {"report": report, "text": format_report(report), "resolution": resolution}
@@ -119,13 +126,9 @@ async def import_preview(file: UploadFile = File(...), session: Session = Depend
     from app.models import ImportPreview
     from app.timeutil import utcnow
 
-    if not (file.filename or "").lower().endswith(".xlsx"):
-        raise HTTPException(400, "Please upload an .xlsx workbook")
     data = await file.read()
-    if len(data) > MAX_UPLOAD_BYTES:
-        raise HTTPException(413, "File too large")
+    name = _checked_upload(file.filename, data)
     token = hashlib.sha256(data).hexdigest()
-    name = Path(file.filename).name
     session.execute(sa_delete(ImportPreview).where(ImportPreview.created_at < utcnow() - timedelta(hours=PREVIEW_TTL_HOURS)))
     if session.scalar(sa_select(ImportPreview).where(ImportPreview.token == token)) is None:
         session.add(ImportPreview(token=token, file_name=name, content=data))
