@@ -369,6 +369,8 @@ feature branch ──push──▶ GitHub Actions: checks + docker      Vercel: 
 
 ## 15. What reaches logs and error monitoring
 
+A failed import or a request id from an error box: see [TROUBLESHOOTING.md](TROUBLESHOOTING.md).
+
 - **Render's log stream is the app's console output**: the same lines as `logs/app.log`. They carry the request id
   (`rid=`), the numeric user id (`uid=`), the route **template** (`/api/admin/invites/{email}`, never the raw path),
   status, durations, counts, numeric security ids and error classes.

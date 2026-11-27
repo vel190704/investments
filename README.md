@@ -105,7 +105,9 @@ make migrate        # apply migrations now (backs up first)
   health check); every push and pull request runs CI (`.github/workflows/ci.yml`).
 - **Going live and running it:** [docs/LAUNCH.md](docs/LAUNCH.md) (go-live checklist, incident runbook),
   [docs/OPERATIONS.md](docs/OPERATIONS.md) (backups with a proven restore, uptime and cold starts, kill switches),
-  [docs/SECURITY.md](docs/SECURITY.md) (security review, `make audit`). Friends and family read `/help` in the app.
+  [docs/SECURITY.md](docs/SECURITY.md) (security review, `make audit`),
+  [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md) (a failed import: request id to Render log lines, cold starts,
+  Render Free limits). Friends and family read `/help` in the app.
 - **Everywhere else** sign-in is required (fail closed): unset or unknown `ENV` counts as production,
   `DEV_AUTH=1` outside development/test refuses to start, and without Supabase settings the app
   refuses to start. Sign-in is by email magic link; only invited emails get in
