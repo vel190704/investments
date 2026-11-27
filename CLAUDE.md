@@ -50,6 +50,9 @@ in-app transaction form) is the only input for holdings and transactions.** See 
 - The Import page previews first (`preview_workbook`: a savepoint that is always rolled back) and
   applies only on Confirm with the one-shot token (the file's sha256). Keep preview and apply on
   the same code path.
+- The import request path (preview, confirm, upload) never calls the network: identifier matching and
+  classification download NSE/AMFI lists, so they run as a background task after the response
+  (`routes._resolve_after_import`). `tests/test_import_network.py` enforces it.
 - No broker/platform adapters, credentials, env vars or reconciliation: removed in Phase 5 by
   decision. Don't reintroduce them.
 

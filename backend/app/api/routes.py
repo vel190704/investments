@@ -6,7 +6,7 @@ import tempfile
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
-from fastapi import APIRouter, Depends, File, HTTPException, Response, UploadFile
+from fastapi import APIRouter, BackgroundTasks, Depends, File, HTTPException, Response, UploadFile
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
@@ -44,7 +44,8 @@ def health():
 
 # ---------------- import
 @router.post("/import")
-async def upload(file: UploadFile = File(...), resolve: bool = True, session: Session = Depends(get_session)):
+async def upload(background: BackgroundTasks, file: UploadFile = File(...), resolve: bool = True,
+                 session: Session = Depends(get_session)):
     if not (file.filename or "").lower().endswith(".xlsx"):
         raise HTTPException(400, "Please upload an .xlsx workbook")
     data = await file.read()
@@ -55,21 +56,52 @@ async def upload(file: UploadFile = File(...), resolve: bool = True, session: Se
         p.write_bytes(data)
         report = import_workbook(session, p, file_name=Path(file.filename).name)
     session.commit()
-    resolution = None
-    if report["ok"] and resolve:
-        try:
-            resolution = resolve_identifiers(session)
-            session.commit()
-        except Exception as e:
-            resolution = {"summary": f"Identifier matching skipped: {e}", "errors": [str(e)]}
-        try:
-            from app.services.classification import refresh_classification
-
-            refresh_classification(session)
-            session.commit()
-        except Exception:
-            session.rollback()
+    resolution = _defer_resolution(background, session) if report["ok"] and resolve else None
     return {"report": report, "text": format_report(report), "resolution": resolution}
+
+
+BACKGROUND_RESOLUTION = {
+    "summary": "running in the background (NSE securities lists and AMFI NAVAll.txt); new matches appear on "
+               "Mappings in a minute or two",
+    "background": True,
+}
+
+
+def _resolve_after_import(user_id: int, request_id: str) -> None:
+    """Identifier matching + classification after an import. They download the NSE lists and AMFI NAVAll.txt
+    (each up to http_timeout_seconds, and the cache is empty after every Render restart), so they never run inside
+    the request: on Render Free a hanging source turned Confirm into a 2-minute request. Never raises."""
+    import logging
+    import time
+
+    from app.db import session_scope
+    from app.logging_config import REQUEST_ID, event
+
+    log = logging.getLogger("app.importer")
+    token = REQUEST_ID.set(request_id)  # the background lines carry the Confirm request's id
+    t0 = time.perf_counter()
+    try:
+        with session_scope(user_id=user_id) as s:
+            res = resolve_identifiers(s)
+        from app.services.classification import refresh_classification
+
+        with session_scope(user_id=user_id) as s:
+            refresh_classification(s)
+        event(log, "import_stage", op="resolve", stage="resolve", outcome="ok",
+              candidates=res.get("created"), problems=len(res.get("errors", [])),
+              duration_ms=round((time.perf_counter() - t0) * 1000))
+    except Exception as e:
+        event(log, "import_stage", logging.WARNING, op="resolve", stage="resolve", outcome="failed",
+              error=type(e).__name__, duration_ms=round((time.perf_counter() - t0) * 1000))
+    finally:
+        REQUEST_ID.reset(token)
+
+
+def _defer_resolution(background: BackgroundTasks, session: Session) -> dict:
+    from app.logging_config import REQUEST_ID
+
+    background.add_task(_resolve_after_import, session.info["user_id"], REQUEST_ID.get())
+    return dict(BACKGROUND_RESOLUTION)
 
 
 PREVIEW_TTL_HOURS = 24
@@ -109,7 +141,7 @@ class ConfirmIn(BaseModel):
 
 
 @router.post("/import/confirm")
-def import_confirm(body: ConfirmIn, session: Session = Depends(get_session)):
+def import_confirm(body: ConfirmIn, background: BackgroundTasks, session: Session = Depends(get_session)):
     import hashlib
     import re as _re
 
@@ -130,20 +162,7 @@ def import_confirm(body: ConfirmIn, session: Session = Depends(get_session)):
         report = import_workbook(session, path, file_name=pv.file_name)
     session.delete(pv)
     session.commit()
-    resolution = None
-    if report["ok"]:
-        try:
-            resolution = resolve_identifiers(session)
-            session.commit()
-        except Exception as e:
-            resolution = {"summary": f"Identifier matching skipped: {e}", "errors": [str(e)]}
-        try:
-            from app.services.classification import refresh_classification
-
-            refresh_classification(session)
-            session.commit()
-        except Exception:
-            session.rollback()
+    resolution = _defer_resolution(background, session) if report["ok"] else None
     return {"report": report, "text": format_report(report), "resolution": resolution}
 
 
