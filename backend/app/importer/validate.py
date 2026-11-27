@@ -17,6 +17,9 @@ ASSET_TYPES = {"STOCK", "ETF", "MF"}
 KNOWN_PLATFORMS = {"Groww", "Zerodha Coin"}
 TXN_COLUMNS = ["date", "type", "asset_type", "name", "symbol", "isin", "scheme_code",
                "quantity", "price", "amount", "charges", "platform", "notes"]
+FALLBACK_COLUMNS = ["as_of_date", "platform", "asset_type", "name", "symbol", "quantity", "invested_amount",
+                    "monthly_plan", "sector", "notes"]
+PLAN_COLUMNS = ["platform", "asset_type", "name", "monthly_amount", "allocation_percent"]
 TXN_REQUIRED = ["date", "type", "asset_type", "name", "quantity", "price", "amount"]
 FALLBACK_REQUIRED = ["as_of_date", "asset_type", "name", "quantity", "invested_amount"]
 PLAN_REQUIRED = ["asset_type", "name", "monthly_amount", "allocation_percent"]

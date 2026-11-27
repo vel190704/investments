@@ -144,6 +144,7 @@ function Report({ r, resolution }: { r: ImportReport; resolution?: string }) {
           monthly_plan: {r.monthly_plan.rows} items, {formatINR(r.monthly_plan.total_paise)}/month, allocation sum{" "}
           {r.monthly_plan.fraction_sum}. {r.monthly_plan.warnings.join(" ")}
         </p>
+        <SheetNotes r={r} />
         {resolution && (
           <Notice>
             Identifier matching: {resolution}. Review on <Link className="underline" href="/mappings">Mappings</Link>.
@@ -188,6 +189,7 @@ function Preview({ p, busy, onConfirm, onCancel }: { p: PreviewResult; busy: boo
           <div><div className="mb-1 text-xs font-medium text-destructive">Errors (these rows will be skipped; nothing is removed while errors exist)</div>
             <ul className="text-xs text-destructive">{t.errors.map((e, i) => <li key={i}>row {e.row}{e.field ? ` [${e.field}]` : ""}: {e.message}</li>)}</ul></div>
         )}
+        <SheetNotes r={p.report} />
         {t.added_rows.length === 0 && t.removed_rows.length === 0 && t.errors.length === 0 && <Notice>No changes: the database already matches this file.</Notice>}
         <div className="flex gap-2">
           <Button onClick={onConfirm} disabled={busy}>{busy ? "Applying…" : "Confirm import"}</Button>
@@ -195,5 +197,27 @@ function Preview({ p, busy, onConfirm, onCancel }: { p: PreviewResult; busy: boo
         </div>
       </div>
     </Section>
+  );
+}
+
+/** Row errors on the other sheets, and columns/sheets the importer does not use (names only, never values). */
+function SheetNotes({ r }: { r: ImportReport }) {
+  const other = [
+    ...r.holdings_fallback.errors.map((e) => `holdings_fallback row ${e.row}: ${e.message}`),
+    ...r.monthly_plan.errors.map((e) => `monthly_plan row ${e.row}: ${e.message}`),
+  ];
+  const cols = Object.entries(r.ignored_columns ?? {});
+  return (
+    <>
+      {other.length > 0 && <ul className="text-xs text-destructive">{other.map((m, i) => <li key={i}>{m}</li>)}</ul>}
+      {(cols.length > 0 || (r.ignored_sheets?.length ?? 0) > 0) && (
+        <p className="text-xs text-muted-foreground">
+          Not used by the importer (left as they are in your file):{" "}
+          {cols.map(([sheet, names]) => `${sheet} column(s) ${names.join(", ")}`).join("; ")}
+          {cols.length > 0 && r.ignored_sheets?.length ? "; " : ""}
+          {r.ignored_sheets?.length ? `sheet(s) ${r.ignored_sheets.join(", ")}` : ""}.
+        </p>
+      )}
+    </>
   );
 }

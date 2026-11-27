@@ -93,6 +93,7 @@ export type ImportReport = {
   monthly_plan: { rows: number; total_paise: number; fraction_sum: string; warnings: string[];
                   errors: { row: number; message: string }[] };
   instruments: { created: string[]; existing: number };
+  ignored_columns?: Record<string, string[]>; ignored_sheets?: string[]; failed_stage?: "parse" | "write" | null;
 };
 export type ImportRun = {
   id: number; started_at: string; file_name: string; ok: boolean;

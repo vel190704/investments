@@ -12,7 +12,7 @@ from sqlalchemy.orm import Session
 
 from app import repository as repo
 from app.importer.validate import (
-    FALLBACK_REQUIRED, PLAN_REQUIRED, TXN_REQUIRED, ParsedTxn, Problem, header_problems,
+    FALLBACK_COLUMNS, PLAN_COLUMNS, TXN_COLUMNS, FALLBACK_REQUIRED, PLAN_REQUIRED, TXN_REQUIRED, ParsedTxn, Problem, header_problems,
     normalise_name, parse_fallback, parse_plan, parse_txn, row_dict,
 )
 from app.models import FallbackHolding, IdentifierCandidate, ImportRun, Instrument, MonthlyPlanItem, Transaction
@@ -21,6 +21,9 @@ from app.services.instruments import get_or_create
 from app.money import format_inr
 from app.timeutil import utcnow
 from app.types import decimal_to_str
+
+
+KNOWN_COLUMNS = {"transactions": TXN_COLUMNS, "holdings_fallback": FALLBACK_COLUMNS, "monthly_plan": PLAN_COLUMNS}
 
 
 def _p(problems: list[Problem]) -> list[dict]:
@@ -111,12 +114,49 @@ def import_workbook(session: Session, path: str | Path, file_name: str | None = 
         "monthly_plan": {"rows": 0, "total_paise": 0, "total_row_paise": None, "fraction_sum": "0",
                          "warnings": [], "errors": []},
         "instruments": {"created": [], "existing": 0},
+        "ignored_columns": {}, "ignored_sheets": [], "failed_stage": None,
     }
     try:
         wb = openpyxl.load_workbook(path, data_only=True, read_only=True)
     except Exception as e:  # corrupt / not an xlsx
         report["fatal"].append(f"Could not open workbook: {e}")
+        report["failed_stage"] = "parse"
         return _finish(session, report)
+    where = {"sheet": None}
+    try:
+        parsed_all = _parse(session, wb, report, where)
+    except Exception as e:  # never an unhandled exception: say which sheet, and that nothing was saved
+        report["fatal"].append(f"Could not read sheet '{where['sheet']}' ({type(e).__name__}: {str(e)[:200]}); "
+                               "nothing was imported")
+        report["failed_stage"] = "parse"
+        return _finish(session, report)
+    if parsed_all is None:
+        return _finish(session, report)
+    parsed, fallbacks, plans, has_errors = parsed_all
+    sp = session.begin_nested()  # a failure while writing must not leave half a file applied
+    try:
+        _sync(session, report, parsed, fallbacks, plans, file_name, has_errors=has_errors)
+        sp.commit()
+    except Exception as e:
+        sp.rollback()
+        report["fatal"].append(f"Saving the rows failed ({type(e).__name__}); nothing was imported. Try again; if "
+                               "it keeps failing, give the admin the request id shown with this message.")
+        report["failed_stage"] = "write"
+        tr = report["transactions"]
+        tr.update(inserted=0, unchanged=0, updated_notes=0, removed=0, added_rows=[], removed_rows=[], matched_ui=[])
+    return _finish(session, report)
+
+
+def _ignored(header: list, known: list[str]) -> list[str]:
+    return [str(h).strip()[:60] for h in header if h is not None and str(h).strip()
+            and str(h).strip().lower() not in known]
+
+
+def _parse(session: Session, wb, report: dict, where: dict):
+    """Validated rows, or None when a fatal problem (missing sheet/column) was recorded. May raise; the caller
+    turns that into a fatal message naming `where['sheet']`."""
+    report["ignored_sheets"] = [n for n in wb.sheetnames
+                                if n not in ("transactions", "holdings_fallback", "monthly_plan", "README")]
 
     for sheet, req in (("transactions", TXN_REQUIRED), ("holdings_fallback", FALLBACK_REQUIRED),
                        ("monthly_plan", PLAN_REQUIRED)):
@@ -124,12 +164,18 @@ def import_workbook(session: Session, path: str | Path, file_name: str | None = 
             if sheet == "transactions" or sheet == "monthly_plan":
                 report["fatal"].append(f"Sheet '{sheet}' not found")
             continue
-        report["fatal"] += header_problems(_rows(wb[sheet])[0], req, sheet)
+        where["sheet"] = sheet
+        header = _rows(wb[sheet])[0]
+        report["fatal"] += header_problems(header, req, sheet)
+        extra = _ignored(header, KNOWN_COLUMNS[sheet])
+        if extra:
+            report["ignored_columns"][sheet] = extra
     if report["fatal"]:
-        return _finish(session, report)
+        return None
 
     # ---- transactions
     tr = report["transactions"]
+    where["sheet"] = "transactions"
     header, rows = _rows(wb["transactions"])
     tr["rows_in_sheet"] = len(rows)
     parsed: list[ParsedTxn] = []
@@ -138,7 +184,7 @@ def import_workbook(session: Session, path: str | Path, file_name: str | None = 
         try:
             t, skip, errs = parse_txn(row_no, row_dict(header, values))
         except Exception as e:  # never crash on a bad row
-            t, skip, errs = None, None, [Problem(row_no, f"unexpected error: {e}")]
+            t, skip, errs = None, None, [Problem(row_no, f"unexpected error ({type(e).__name__}): {e}")]
         if skip:
             tr["skipped"].append({"row": row_no, "reason": skip})
         errors += errs
@@ -152,13 +198,14 @@ def import_workbook(session: Session, path: str | Path, file_name: str | None = 
     fb = report["holdings_fallback"]
     fallbacks = []
     if "holdings_fallback" in wb.sheetnames:
+        where["sheet"] = "holdings_fallback"
         header_f, rows_f = _rows(wb["holdings_fallback"])
         fb["rows"] = len(rows_f)
         for row_no, values in rows_f:
             try:
                 f, skip, errs = parse_fallback(row_no, row_dict(header_f, values))
             except Exception as e:
-                f, skip, errs = None, None, [Problem(row_no, f"unexpected error: {e}")]
+                f, skip, errs = None, None, [Problem(row_no, f"unexpected error ({type(e).__name__}): {e}")]
             if skip:
                 fb["skipped"].append({"row": row_no, "reason": skip})
             fb["errors"] += _p(errs)
@@ -167,11 +214,15 @@ def import_workbook(session: Session, path: str | Path, file_name: str | None = 
 
     # ---- monthly_plan
     mp = report["monthly_plan"]
+    where["sheet"] = "monthly_plan"
     header_p, rows_p = _rows(wb["monthly_plan"])
     plans = []
     for row_no, values in rows_p:
         r = row_dict(header_p, values)
-        p, skip, errs = parse_plan(row_no, r)
+        try:
+            p, skip, errs = parse_plan(row_no, r)
+        except Exception as e:  # never crash on a bad row
+            p, skip, errs = None, None, [Problem(row_no, f"unexpected error ({type(e).__name__}): {e}")]
         if skip == "TOTAL":
             try:
                 from app.money import rupees_to_paise
@@ -195,8 +246,8 @@ def import_workbook(session: Session, path: str | Path, file_name: str | None = 
             mp["warnings"].append(f"row {p.row}: {p.name} amount share differs from allocation_percent")
 
     tr["errors"] = _p(errors)
-    _sync(session, report, parsed, fallbacks, plans, file_name, has_errors=bool(errors))
-    return _finish(session, report)
+    where["sheet"] = None
+    return parsed, fallbacks, plans, bool(errors)
 
 
 def _instrument(session: Session, cache: dict[str, Instrument], report: dict, key: str, asset_type: str,
@@ -376,6 +427,10 @@ def format_report(report: dict) -> str:
         f"  items: {mp['rows']}, monthly total: {format_inr(mp['total_paise'])}, allocation sum: {mp['fraction_sum']}",
     ]
     lines += [f"    warning: {w}" for w in mp["warnings"]]
+    for sheet, cols in report.get("ignored_columns", {}).items():
+        lines += [f"{sheet}: ignored column(s) not used by the importer: {', '.join(cols)}"]
+    if report.get("ignored_sheets"):
+        lines += [f"ignored sheet(s): {', '.join(report['ignored_sheets'])}"]
     lines += [f"    ERROR row {e['row']}: {e['message']}" for e in mp["errors"]]
     created = report["instruments"]["created"]
     lines += [f"instruments: {len(created)} created, {report['instruments']['existing']} already known"]
