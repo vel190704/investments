@@ -43,26 +43,66 @@ def health():
 
 
 # ---------------- import
-def _checked_upload(filename: str | None, data: bytes) -> str:
+def _import_log(op: str, t0: float, status: int, stage: str, outcome: str, nbytes: int | None,
+                report: dict | None = None, error: str | None = None) -> None:
+    """One `import_stage` line per import request (the request id is added by the logger): enough to find where it
+    failed (upload, parse, write, resolve) from the id shown in the browser. Counts only, never workbook content."""
+    import logging
+    import time
+
+    from app.logging_config import event
+
+    tr = (report or {}).get("transactions", {})
+    fields = {"op": op, "stage": stage, "outcome": outcome, "status": status, "file_bytes": nbytes,
+              "rows": tr.get("rows_in_sheet"), "errors": len(tr.get("errors", [])) if report else None,
+              "fatal": len(report["fatal"]) if report else None,
+              "duration_ms": round((time.perf_counter() - t0) * 1000)}
+    if error:
+        fields["error"] = error
+    level = logging.WARNING if outcome in ("rejected", "fatal", "error") else logging.INFO
+    event(logging.getLogger("app.importer"), "import_stage", level, **{k: v for k, v in fields.items() if v is not None})
+
+
+def _log_report(op: str, t0: float, nbytes: int, report: dict) -> None:
+    if report["fatal"]:
+        _import_log(op, t0, 200, report.get("failed_stage") or "parse", "fatal", nbytes, report)
+    else:
+        _import_log(op, t0, 200, "done", "row_errors" if report["transactions"]["errors"] else "ok", nbytes, report)
+
+
+def _checked_upload(op: str, t0: float, filename: str | None, data: bytes) -> str:
     """Extension + zip signature + size (the content type is ignored); a 400/413 with the reason otherwise."""
     from app.importer.upload import UploadRejected, check_upload
 
     try:
         return check_upload(filename, data, MAX_UPLOAD_BYTES)
     except UploadRejected as e:
+        _import_log(op, t0, e.status, "upload", "rejected", len(data))
         raise HTTPException(e.status, e.message) from None
+
+
+def _commit(op: str, t0: float, session: Session, nbytes: int, report: dict) -> None:
+    try:
+        session.commit()
+    except Exception as e:
+        _import_log(op, t0, 500, "write", "error", nbytes, report, error=type(e).__name__)
+        raise
 
 
 @router.post("/import")
 async def upload(background: BackgroundTasks, file: UploadFile = File(...), resolve: bool = True,
                  session: Session = Depends(get_session)):
+    import time
+
+    t0 = time.perf_counter()
     data = await file.read()
-    name = _checked_upload(file.filename, data)
+    name = _checked_upload("upload", t0, file.filename, data)
     with tempfile.TemporaryDirectory() as d:
         p = Path(d) / "upload.xlsx"
         p.write_bytes(data)
         report = import_workbook(session, p, file_name=name)
-    session.commit()
+    _commit("upload", t0, session, len(data), report)
+    _log_report("upload", t0, len(data), report)
     resolution = _defer_resolution(background, session) if report["ok"] and resolve else None
     return {"report": report, "text": format_report(report), "resolution": resolution}
 
@@ -126,8 +166,11 @@ async def import_preview(file: UploadFile = File(...), session: Session = Depend
     from app.models import ImportPreview
     from app.timeutil import utcnow
 
+    import time
+
+    t0 = time.perf_counter()
     data = await file.read()
-    name = _checked_upload(file.filename, data)
+    name = _checked_upload("preview", t0, file.filename, data)
     token = hashlib.sha256(data).hexdigest()
     session.execute(sa_delete(ImportPreview).where(ImportPreview.created_at < utcnow() - timedelta(hours=PREVIEW_TTL_HOURS)))
     if session.scalar(sa_select(ImportPreview).where(ImportPreview.token == token)) is None:
@@ -136,6 +179,7 @@ async def import_preview(file: UploadFile = File(...), session: Session = Depend
         path = Path(d) / "preview.xlsx"
         path.write_bytes(data)
         report = preview_workbook(session, path, file_name=name)
+    _log_report("preview", t0, len(data), report)
     return {"token": token, "file_name": name, "report": report, "text": format_report(report)}
 
 
@@ -147,6 +191,9 @@ class ConfirmIn(BaseModel):
 def import_confirm(body: ConfirmIn, background: BackgroundTasks, session: Session = Depends(get_session)):
     import hashlib
     import re as _re
+    import time
+
+    t0 = time.perf_counter()
 
     from sqlalchemy import select as sa_select
 
@@ -156,15 +203,19 @@ def import_confirm(body: ConfirmIn, background: BackgroundTasks, session: Sessio
         raise HTTPException(422, "invalid token")
     pv = session.scalar(sa_select(ImportPreview).where(ImportPreview.token == body.token))
     if pv is None:
-        raise HTTPException(404, "Preview expired or not found; upload the file again")
+        _import_log("confirm", t0, 404, "upload", "rejected", None)
+        raise HTTPException(404, "Preview expired or not found (it is used once, and kept for 24 hours). If you "
+                                 "confirmed it already, check Import history; otherwise upload the file again.")
     if hashlib.sha256(pv.content).hexdigest() != body.token:
         raise HTTPException(409, "The previewed file changed; upload it again")
+    nbytes = len(pv.content)
     with tempfile.TemporaryDirectory() as d:
         path = Path(d) / "confirm.xlsx"
         path.write_bytes(pv.content)
         report = import_workbook(session, path, file_name=pv.file_name)
     session.delete(pv)
-    session.commit()
+    _commit("confirm", t0, session, nbytes, report)
+    _log_report("confirm", t0, nbytes, report)
     resolution = _defer_resolution(background, session) if report["ok"] else None
     return {"report": report, "text": format_report(report), "resolution": resolution}
 
