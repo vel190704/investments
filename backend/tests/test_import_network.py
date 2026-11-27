@@ -104,3 +104,29 @@ def test_legacy_upload_route_also_defers_matching(api, tmp_path, monkeypatch):
         r = api.post("/api/import", files={"file": ("book.xlsx", f, "application/octet-stream")})
     assert r.status_code == 200 and r.json()["resolution"]["background"] is True
     assert len(seen) == 1
+
+
+def test_preview_is_committed_before_the_response_is_sent(api, tmp_path):
+    """FastAPI closes request-scoped yield dependencies (our session) only after the response is sent, so a Confirm
+    sent right after the preview answer (fast tap, slow 0.1 CPU server) found no preview and got a 404. Measured
+    against the image under --cpus 0.1. The handler must commit itself."""
+    import asyncio
+    import io
+
+    from starlette.datastructures import Headers, UploadFile
+
+    from app import db
+    from app.api import routes
+    from app.models import ImportPreview
+    from tests.conftest import make_user
+
+    data = write_workbook(tmp_path / "b.xlsx").read_bytes()
+    up = UploadFile(io.BytesIO(data), filename="b.xlsx", headers=Headers({"content-type": "application/octet-stream"}))
+    uid = make_user()
+    s = db.session_scope(user_id=uid).__enter__()  # the request's session, left open like the dependency does
+    try:
+        out = asyncio.run(routes.import_preview(up, s))
+        with db.session_scope(user_id=uid) as other:  # what a concurrent Confirm request would see
+            assert other.query(ImportPreview).filter_by(token=out["token"]).count() == 1
+    finally:
+        s.close()

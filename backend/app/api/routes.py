@@ -179,6 +179,9 @@ async def import_preview(file: UploadFile = File(...), session: Session = Depend
         path = Path(d) / "preview.xlsx"
         path.write_bytes(data)
         report = preview_workbook(session, path, file_name=name)
+    # Commit now: FastAPI closes the session dependency only after the response is sent, and a Confirm sent right
+    # after this answer must find the stored preview (it got a 404 on a slow 0.1 CPU instance).
+    _commit("preview", t0, session, len(data), report)
     _log_report("preview", t0, len(data), report)
     return {"token": token, "file_name": name, "report": report, "text": format_report(report)}
 
