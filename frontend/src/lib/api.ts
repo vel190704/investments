@@ -3,7 +3,7 @@
 import { useCallback, useEffect, useState } from "react";
 import { BACKEND_DOWN, messageFromBody, messageFromText, withSuffix } from "./apierror";
 import { AUTH_MODE, PUBLIC_PATHS, accessToken } from "./auth";
-import { ServerUnavailable, withWake } from "./wake";
+import { ServerUnavailable, newRequestId, withWake } from "./wake";
 
 // ---- types (money: integer paise; decimals: strings) ----
 export type Xirr = { rate: string | null; note: string | null };
@@ -425,19 +425,24 @@ async function handle<T>(res: Response): Promise<T> {
 // /api/* is proxied to the backend by next.config.ts.
 const API_BASE = `${process.env.NEXT_PUBLIC_API_URL ?? ""}/api`;
 
-async function send(path: string, init: RequestInit = {}): Promise<Response> {
+type SendOptions = { idempotent?: boolean };
+
+async function send(path: string, init: RequestInit = {}, opts: SendOptions = {}): Promise<Response> {
   const token = await accessToken();
   const headers = new Headers(init.headers);
   if (token) headers.set("Authorization", `Bearer ${token}`);
+  const rid = newRequestId();  // the backend adopts it: findable in the logs even if no answer ever arrives
+  headers.set("X-Request-ID", rid);
   const method = (init.method ?? "GET").toUpperCase();
   let res: Response;
   try {
-    res = await withWake(() => fetch(`${API_BASE}${path}`, { ...init, headers }), method);
+    res = await withWake(() => fetch(`${API_BASE}${path}`, { ...init, headers }), method,
+                         { idempotent: opts.idempotent, requestId: rid });
   } catch (e) {
     if (!(e instanceof ServerUnavailable)) throw e;
     // local dev without the backend: say how to start it
     const msg = !process.env.NEXT_PUBLIC_API_URL && e.status === 0 ? BACKEND_DOWN : e.message;
-    throw new ApiError(msg, e.status, null, msg);
+    throw new ApiError(withSuffix(msg, e.status, rid), e.status, rid, msg);
   }
   if (res.status === 401 && AUTH_MODE === "supabase" && typeof window !== "undefined"
       && !PUBLIC_PATHS.includes(window.location.pathname)) {
@@ -465,14 +470,15 @@ export async function apiGet<T>(path: string): Promise<T> {
   return handle<T>(await send(path, { cache: "no-store" }));
 }
 
-export async function apiPost<T>(path: string, body?: unknown): Promise<T> {
+/** `idempotent`: safe to send twice (e.g. the import preview, a dry run), so it is retried through a cold start. */
+export async function apiPost<T>(path: string, body?: unknown, opts: SendOptions = {}): Promise<T> {
   const init: RequestInit = { method: "POST" };
   if (body instanceof FormData) init.body = body;
   else if (body !== undefined) {
     init.body = JSON.stringify(body);
     init.headers = { "Content-Type": "application/json" };
   }
-  return handle<T>(await send(path, init));
+  return handle<T>(await send(path, init, opts));
 }
 
 export async function apiPut<T>(path: string, body: unknown): Promise<T> {

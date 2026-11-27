@@ -31,3 +31,10 @@ test("suffix round-trips status and request id", () => {
   assert.deepEqual(parseErrorText("plain"), { message: "plain", status: null, requestId: null });
   assert.deepEqual(parseErrorText(withSuffix("x", 502, null)), { message: "x", status: 502, requestId: null });
 });
+
+test("no response: the suffix keeps the request id so it can be searched in the logs", () => {
+  const t = withSuffix("No answer", 0, "c0ffee123456");
+  assert.equal(t, "No answer [no response · request c0ffee123456]");
+  assert.deepEqual(parseErrorText(t), { message: "No answer", status: null, requestId: "c0ffee123456" });
+  assert.deepEqual(parseErrorText(withSuffix("x", 0, null)), { message: "x", status: null, requestId: null });
+});

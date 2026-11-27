@@ -35,15 +35,16 @@ export function messageFromText(status: number, text: string): string {
   return t && t.length < 200 && !t.startsWith("<") ? t : `Request failed (HTTP ${status})`;
 }
 
-const SUFFIX = / \[HTTP (\d{3})(?: · request ([A-Za-z0-9._:-]{1,64}))?\]$/;
+const SUFFIX = / \[(?:HTTP (\d{3})|no response)(?: · request ([A-Za-z0-9._:-]{1,64}))?\]$/;
 
+/** status 0 = no response at all (network error); the request id is then the one the browser sent. */
 export function withSuffix(message: string, status: number, requestId: string | null): string {
-  return `${message} [HTTP ${status}${requestId ? ` · request ${requestId}` : ""}]`;
+  return `${message} [${status ? `HTTP ${status}` : "no response"}${requestId ? ` · request ${requestId}` : ""}]`;
 }
 
 /** Inverse of withSuffix: lets ErrorBox show status and request id separately (with a copy button). */
 export function parseErrorText(text: string): { message: string; status: number | null; requestId: string | null } {
   const m = text.match(SUFFIX);
   if (!m) return { message: text, status: null, requestId: null };
-  return { message: text.slice(0, m.index), status: Number(m[1]), requestId: m[2] ?? null };
+  return { message: text.slice(0, m.index), status: m[1] ? Number(m[1]) : null, requestId: m[2] ?? null };
 }

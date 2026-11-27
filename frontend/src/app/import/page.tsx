@@ -4,7 +4,7 @@ import Link from "next/link";
 import { useState } from "react";
 import { ErrorBox, Notice, PageHeader, Section } from "@/components/common";
 import { Button } from "@/components/ui/button";
-import { apiPost, useApi, type ImportReport, type ImportRun } from "@/lib/api";
+import { ApiError, apiPost, useApi, type ImportReport, type ImportRun } from "@/lib/api";
 import { formatDateTime, formatINR } from "@/lib/format";
 
 type UploadResult = { report: ImportReport; text: string; resolution: { summary: string } | null };
@@ -29,7 +29,8 @@ export default function ImportPage() {
     try {
       const fd = new FormData();
       fd.append("file", file);
-      setPreview(await apiPost<PreviewResult>("/import/preview", fd));
+      // a dry run keyed by the file's hash: safe to resend, so it is retried while the server wakes up
+      setPreview(await apiPost<PreviewResult>("/import/preview", fd, { idempotent: true }));
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
     } finally {
@@ -39,12 +40,15 @@ export default function ImportPage() {
   async function confirm() {
     if (!preview) return;
     setBusy(true);
+    setError(null);
     try {
       setResult(await apiPost<UploadResult>("/import/confirm", { token: preview.token }));
       setPreview(null);
       void runs.reload();
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
+      // No answer (status 0) or a used token (404): the import may have been applied; the history shows it.
+      if (e instanceof ApiError && (e.status === 0 || e.status === 404)) void runs.reload();
     } finally {
       setBusy(false);
     }

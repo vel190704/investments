@@ -10,11 +10,36 @@ export const SLOW_AFTER_MS = 3000;
 export const RETRY_BUDGET_MS = 90_000;
 const DELAYS_MS = [1000, 2000, 4000, 8000, 15000];
 
+/** What a failed request means, so the page can say the right thing:
+ * - cold_start: the hosting proxy's 502/503/504 (no X-Request-ID: the app never answered); retried for reads;
+ * - no_response: a network error. On Render Free this is what a sleeping server looks like from another origin
+ *   (its loading page has no CORS headers), but also a dropped connection or a request cut off mid-way;
+ * - server_error: the app answered 5xx (has a request id; show it with a copy button);
+ * - validation: the app refused the input (400/413/422; show its message, e.g. the rows);
+ * - client_error: any other 4xx (404, 409, 429, ...). */
+export type FailureKind = "cold_start" | "no_response" | "server_error" | "validation" | "client_error";
+
+export function classifyFailure(status: number, hasRequestId: boolean): FailureKind {
+  if (status === 0) return "no_response";
+  if (!hasRequestId && (status === 502 || status === 503 || status === 504)) return "cold_start";
+  if (status >= 500) return "server_error";
+  if (status === 400 || status === 413 || status === 422) return "validation";
+  return "client_error";
+}
+
 /** True when the failure looks like the server is asleep or starting, not an answer from the app itself.
  * Every response from the app carries X-Request-ID; the hosting proxy's 502/503/504 pages and network errors don't. */
 export function isWaking(status: number, hasRequestId: boolean): boolean {
-  if (status === 0) return true;  // network error: no response at all
-  return !hasRequestId && (status === 502 || status === 503 || status === 504);
+  const k = classifyFailure(status, hasRequestId);
+  return k === "cold_start" || k === "no_response";
+}
+
+/** A per-request id the browser sends as X-Request-ID; the backend adopts it, so even a request whose answer never
+ * arrived can be found in the server logs. Matches the backend's accepted pattern ([A-Za-z0-9._-]{1,64}). */
+export function newRequestId(): string {
+  const bytes = new Uint8Array(6);
+  globalThis.crypto.getRandomValues(bytes);
+  return "w" + Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
 }
 
 /** Wait before retry number `attempt` (0-based): 1, 2, 4, 8, then every 15 seconds. */
@@ -22,15 +47,34 @@ export function delayFor(attempt: number): number {
   return DELAYS_MS[Math.min(Math.max(attempt, 0), DELAYS_MS.length - 1)];
 }
 
-/** Only reads are retried automatically: a POST/PUT/DELETE might have been processed, so the person decides. */
-export function shouldRetry(method: string, elapsedMs: number, nextDelayMs: number): boolean {
-  return method.toUpperCase() === "GET" && elapsedMs + nextDelayMs <= RETRY_BUDGET_MS;
+/** Reads, and writes marked idempotent (the import preview: a dry run keyed by the file's hash), are retried
+ * automatically; any other POST/PUT/DELETE might have been processed, so the person decides. */
+export function shouldRetry(method: string, elapsedMs: number, nextDelayMs: number, idempotent = false): boolean {
+  return (method.toUpperCase() === "GET" || idempotent) && elapsedMs + nextDelayMs <= RETRY_BUDGET_MS;
 }
 
 export const WAKING_MESSAGE =
   "The server is waking up (it sleeps when nobody has used it for a while). This usually takes under a minute.";
+export const SLOW_MESSAGE = "Still waiting for the server… Some requests (an import, a price refresh) take a while.";
 export const DOWN_MESSAGE =
   "The server is not responding right now. Please try again in a few minutes; if it keeps happening, tell the admin.";
+export const NO_ANSWER_WRITE =
+  "No answer from the server: the connection dropped, or the server was asleep or restarting. This change may or " +
+  "may not have been saved: check before trying again (for an import, look at Import history).";
+
+/** The message once automatic retries are used up: a persistent failure, never "waking up". */
+export function stillFailingMessage(elapsedMs: number, requestId: string | null): string {
+  return `Still failing after ${Math.round(elapsedMs / 1000)} s: the server did not answer. ` +
+    "Try again in a few minutes; if it keeps happening, tell the admin" +
+    (requestId ? ` the request id ${requestId}.` : ".");
+}
+
+export function bannerText(state: Connection): string {
+  if (state === "waking") return `${WAKING_MESSAGE} Retrying automatically…`;
+  if (state === "down") return DOWN_MESSAGE;
+  if (state === "slow") return SLOW_MESSAGE;
+  return "";
+}
 
 /** The banner's state, from what is going on now. */
 export function connectionState(o: { pendingSlow: boolean; retrying: boolean; gaveUp: boolean }): Connection {
@@ -97,16 +141,18 @@ export const connection = {
 };
 
 export class ServerUnavailable extends Error {
-  constructor(message: string, readonly status: number) {
+  constructor(message: string, readonly status: number, readonly kind: FailureKind = "no_response",
+              readonly requestId: string | null = null) {
     super(message);
   }
 }
 
-/** Run one request with the cold-start handling: retries GETs while the server wakes up (backoff, within the
- * budget), reports progress to `conn`, and throws ServerUnavailable with a friendly message when it gives up. */
+/** Run one request with the cold-start handling: retries GETs (and idempotent POSTs) while the server wakes up
+ * (backoff, within the budget), reports progress to `conn`, and throws ServerUnavailable when it gives up: "still
+ * failing" with the request id after retries, or "no answer, may or may not be saved" for a write. */
 export async function withWake(
   attemptFetch: () => Promise<Response | null>, method: string,
-  deps: { now?: () => number; conn?: typeof connection } = {},
+  deps: { now?: () => number; conn?: typeof connection; idempotent?: boolean; requestId?: string | null } = {},
 ): Promise<Response> {
   const now = deps.now ?? Date.now;
   const conn = deps.conn ?? connection;
@@ -130,10 +176,14 @@ export async function withWake(
         return res;
       }
       const delay = delayFor(attempt++);
-      if (!shouldRetry(method, now() - started, delay)) {
+      const retryable = method.toUpperCase() === "GET" || !!deps.idempotent;
+      if (!shouldRetry(method, now() - started, delay, deps.idempotent)) {
         conn.failed();
-        throw new ServerUnavailable(method.toUpperCase() === "GET" ? DOWN_MESSAGE
-          : `${WAKING_MESSAGE} Your change was probably not saved: check, then try again in a minute.`, status);
+        const kind = classifyFailure(status, false);
+        const rid = deps.requestId ?? null;
+        if (!retryable) throw new ServerUnavailable(NO_ANSWER_WRITE, status, kind, rid);
+        throw new ServerUnavailable(method.toUpperCase() === "GET" && rid === null ? DOWN_MESSAGE
+          : stillFailingMessage(now() - started, rid), status, kind, rid);
       }
       if (!retrying) {
         retrying = true;
